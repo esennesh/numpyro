@@ -207,7 +207,16 @@ def test_parameter_refresh(cache, monkeypatch):
         assert_allclose(delta, expected - state.total, rtol=1e-5, atol=1e-5)
         assert_allclose(delta_only(state), delta, rtol=1e-5, atol=1e-5)
         assert_allclose(updated.total, expected, rtol=1e-5, atol=1e-5)
-        reset = inc.resync(updated, model_args=(data,))
+        kept = inc.resync(updated, model_args=(data,))
+        for name, value in params.items():
+            assert_allclose(kept.params[name], value)
+        assert_allclose(
+            kept.total,
+            inc.program.log_density(params, updated.z, (data,)),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        reset = inc.resync(updated, model_args=(data,), param_map=inc.init_params)
         for name, value in inc.init_params.items():
             assert_allclose(reset.params[name], value)
         assert_allclose(
