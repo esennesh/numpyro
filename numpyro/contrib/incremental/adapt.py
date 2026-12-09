@@ -624,7 +624,7 @@ class IncrementalMCMC(MCMCKernel):
         values = self._draw_init(key_init, model_args, model_kwargs)
         if init_params is not None:
             values = {**values, **init_params}
-        state = inc.init(values, model_args, model_kwargs)
+        state = inc.init(values, model_args, model_kwargs, unconstrained=True)
         blocks = tuple(
             b.init(inc, state, k, self._num_warmup, model_args, model_kwargs)
             for b, k in zip(self._blocks, block_keys)

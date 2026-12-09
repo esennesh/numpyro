@@ -296,3 +296,34 @@ def test_constrained_and_unconstrained_changes(cache):
     assert_allclose(db_c, db_u, **TOL)
     assert_allclose(sb_c.z["x"], sb_u.z["x"], **TOL)
 
+
+@pytest.mark.parametrize("cache", ["all", "plan"])
+def test_constrained_and_unconstrained_init(cache):
+    gmm_entry = ZOO["gmm"]
+    inc = IncrementalDensity(gmm_entry.model, gmm_entry.args, cache=cache)
+    inc.plan_site_changes()
+
+    u_vals = {
+        "w": jnp.array([0.2, -0.4], dtype=jnp.float32),
+        "s": jnp.array(-0.3, dtype=jnp.float32),
+        "mu": jnp.array([-1.0, 0.5, 2.0], dtype=jnp.float32),
+        "z": jnp.zeros(gmm_entry.args[0].shape[0], dtype=jnp.int32),
+    }
+    c_vals = {
+        name: (u if inc.sites[name].transform is None else inc.sites[name].transform(u))
+        for name, u in u_vals.items()
+    }
+    assert c_vals["w"].shape == (3,)
+
+    state_c = inc.init(c_vals, model_args=gmm_entry.args)
+    state_u = inc.init(u_vals, model_args=gmm_entry.args, unconstrained=True)
+    for name in inc.sites:
+        assert_allclose(state_c.z[name], state_u.z[name], **TOL)
+    assert_allclose(state_c.total, state_u.total, **TOL)
+    _check_state(inc, state_c, gmm_entry)
+
+    # Shape mismatches raise when the space flag does not match the values.
+    with pytest.raises(ValueError, match="Constrained value for 'w'"):
+        inc.init(u_vals, model_args=gmm_entry.args)
+    with pytest.raises(ValueError, match="Unconstrained value for 'w'"):
+        inc.init(c_vals, model_args=gmm_entry.args, unconstrained=True)

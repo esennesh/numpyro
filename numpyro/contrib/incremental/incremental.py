@@ -27,8 +27,7 @@ from numpyro.contrib.incremental.interpreter import (
 )
 from numpyro.infer.initialization import init_to_sample
 
-IncrementalState = namedtuple("IncrementalState", ["params", "z", "cache",
-                                                   "total"])
+IncrementalState = namedtuple("IncrementalState", ["params", "z", "cache", "total"])
 IncrementalState.__doc__ = """
 State of an incremental density: ``params`` the current point-estimated density
 parameters, ``z`` the current latent values (continuous sites unconstrained),
@@ -205,17 +204,59 @@ class IncrementalDensity:
         return int(sum(np.prod(v.shape) for v in state.cache.values()))
 
     # ------------------------------------------------------------------ API
-    def init(self, values=None, model_args=(), model_kwargs=None,
-             param_map=None):
+    def init(
+        self,
+        values=None,
+        model_args=(),
+        model_kwargs=None,
+        param_map=None,
+        *,
+        unconstrained=False,
+    ):
         """Build the state using a reusable JIT evaluator and current parameters.
 
-        ``param_map`` defaults to the prototype parameters. Parameter values are
-        runtime inputs; their dependent intermediates are recomputed on every call.
+        :param dict values: optional mapping from every latent site name to its initial
+            value, in constrained/target space by default (or in unconstrained Euclidean
+            space when ``unconstrained=True``). Defaults to the initial values from
+            ``init_strategy``.
+        :param tuple model_args: model positional arguments.
+        :param dict model_kwargs: model keyword arguments.
+        :param dict param_map: optional mapping of parameter/mutable site values;
+            defaults to the prototype parameters. Parameter values are runtime inputs;
+            their dependent intermediates are recomputed on every call.
+        :param bool unconstrained: whether continuous values in ``values`` are supplied
+            in unconstrained Euclidean space (default ``False``).
         """
         param_map = dict(self.init_params if param_map is None else param_map)
-        values = dict(self.init_values if values is None else values)
-        inputs = self.program.flatten_inputs(param_map, values, model_args,
-                                             model_kwargs)
+        if values is None:
+            z = dict(self.init_values)
+        else:
+            missing = [name for name in self.program.site_names if name not in values]
+            if missing:
+                raise ValueError(f"Missing values for sites {missing}.")
+            z = {}
+            for name in self.program.site_names:
+                meta = self.sites[name]
+                v = jnp.asarray(values[name])
+                t = meta.transform
+                constrained = not unconstrained and t is not None
+                expected = (
+                    tuple(t.forward_shape(meta.shape))
+                    if constrained
+                    else tuple(meta.shape)
+                )
+                if tuple(v.shape) != expected:
+                    space = "Constrained" if constrained else "Unconstrained"
+                    if meta.is_discrete:
+                        space = "Initial"
+                    raise ValueError(
+                        f"{space} value for '{name}' has shape {v.shape}, expected "
+                        f"{expected}."
+                    )
+                if constrained:
+                    v = t.inv(v)
+                z[name] = v
+        inputs = self.program.flatten_inputs(param_map, z, model_args, model_kwargs)
         if self._cache_evaluator is None:
             program, table, keys = self.program, self.table, self.cache_keys
 
@@ -226,10 +267,9 @@ class IncrementalDensity:
 
             self._cache_evaluator = jax.jit(evaluate)
         cache, total = self._cache_evaluator(inputs)
-        return IncrementalState(param_map, values, cache, total)
+        return IncrementalState(param_map, z, cache, total)
 
-    def apply(self, state, change, model_args=(), model_kwargs=None,
-              read_values=None):
+    def apply(self, state, change, model_args=(), model_kwargs=None, read_values=None):
         """
         Apply ``change``; returns ``(delta, new_state)``.
 
@@ -247,11 +287,13 @@ class IncrementalDensity:
         new_cache = dict(state.cache)
         new_cache.update(updates)
         new_z = apply_change_to_values(state.z, input_deltas(change, self.program))
-        return delta, IncrementalState(state.params, new_z, new_cache,
-                                       state.total + delta)
+        return delta, IncrementalState(
+            state.params, new_z, new_cache, state.total + delta
+        )
 
-    def apply_delta(self, state, change, model_args=(), model_kwargs=None,
-                    read_values=None):
+    def apply_delta(
+        self, state, change, model_args=(), model_kwargs=None, read_values=None
+    ):
         """Only the change in joint log density (no cache update)."""
         prog = self._compile(change)
         arg_leaves = self.program.flatten_args(model_args, model_kwargs)
@@ -271,8 +313,11 @@ class IncrementalDensity:
         update before performing further incremental latent updates.
         """
         return self.init(
-            state.z, model_args, model_kwargs,
+            state.z,
+            model_args,
+            model_kwargs,
             state.params if param_map is None else param_map,
+            unconstrained=True,
         )
 
     def factor_values(self, state):
