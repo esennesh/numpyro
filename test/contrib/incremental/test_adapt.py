@@ -107,7 +107,9 @@ def test_explicit_steps_with_sa_and_vectorized_chains():
     inc = kernel.incremental_density
     for chain in range(2):
         z = {k: v[chain] for k, v in state.z.items()}
-        total = inc.program.log_density({k: v[chain] for k, v in state.inc.params.items()}, z, (y,))
+        total = inc.program.log_density(
+            {k: v[chain] for k, v in state.inc.params.items()}, z, (y,)
+        )
         assert_allclose(state.inc.total[chain], total, rtol=1e-4, atol=1e-2)
 
 
@@ -133,6 +135,27 @@ def test_from_hmc_gibbs_with_user_gibbs_fn():
     for name in ("x", "y"):
         assert_allclose(samples[name].mean(), 4.0 / 9.0, atol=0.1)
         assert_allclose(samples[name].std(), np.sqrt(4.0 - 16.0 / 9.0), atol=0.1)
+
+
+def test_gibbs_fn_with_constrained_simplex_site():
+    counts = jnp.array([1, 0, 2, 2, 1, 2], dtype=jnp.int32)
+
+    def model(y):
+        w = numpyro.sample("w", dist.Dirichlet(jnp.ones(3)))
+        with numpyro.plate("data", y.shape[0]):
+            z = numpyro.sample("z", dist.Categorical(w))
+            numpyro.sample("obs", dist.Normal(z, 0.5), obs=y.astype(jnp.float32))
+
+    def gibbs_fn(rng_key, gibbs_sites, other_sites):
+        alpha = 1.0 + jnp.bincount(other_sites["z"], length=3)
+        return {"w": dist.Dirichlet(alpha).sample(rng_key)}
+
+    kernel = IncrementalMCMC(model, [(None, DiscreteGibbs()), ("w", gibbs_fn)])
+    mcmc = MCMC(kernel, num_warmup=100, num_samples=400, progress_bar=False)
+    mcmc.run(random.key(0), counts)
+    w = mcmc.get_samples()["w"]
+    assert w.shape == (400, 3)
+    assert_allclose(w.sum(-1), jnp.ones(400), atol=1e-5)
 
 
 def test_plain_hmc_adapts():

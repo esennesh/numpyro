@@ -113,7 +113,9 @@ class PotentialBlock(Block):
 
         def gen(*args, _inc=None, **kwargs):
             def potential_fn(z_block):
-                delta, _ = inc.apply_delta(_inc, Change.dense(z_block), args, kwargs)
+                delta, _ = inc.apply_delta(
+                    _inc, Change.dense(z_block, unconstrained=True), args, kwargs
+                )
                 return -(_inc.total + delta)
 
             return potential_fn
@@ -134,7 +136,8 @@ class PotentialBlock(Block):
                 {
                     s: jnp.zeros(inc.sites[s].shape, inc.sites[s].dtype)
                     for s in self.sites
-                }
+                },
+                unconstrained=True,
             )
         ]
 
@@ -163,7 +166,9 @@ class PotentialBlock(Block):
                 z=z_b, potential_energy=potential_fn(z_b)
             )
         block_state = self.kernel.sample(block_state, model_args, kwargs)
-        change = Change.dense({s: block_state.z[s] for s in self.sites})
+        change = Change.dense(
+            {s: block_state.z[s] for s in self.sites}, unconstrained=True
+        )
         _, state = inc.apply(state, change, model_args, model_kwargs)
         return state, block_state
 
@@ -345,7 +350,8 @@ class RandomWalk(Block):
                 {
                     s: jnp.zeros(inc.sites[s].shape, inc.sites[s].dtype)
                     for s in self.sites
-                }
+                },
+                unconstrained=True,
             )
         ]
 
@@ -365,12 +371,14 @@ class RandomWalk(Block):
             for s, k in zip(self.sites, keys[1:])
         }
         delta, _ = inc.apply_delta(
-            state, Change.dense(proposal), model_args, model_kwargs
+            state, Change.dense(proposal, unconstrained=True), model_args, model_kwargs
         )
         delta = jnp.where(jnp.isfinite(delta), delta, -jnp.inf)
         accept = random.exponential(keys[0]) > -delta
         new = {s: jnp.where(accept, proposal[s], state.z[s]) for s in self.sites}
-        _, state = inc.apply(state, Change.dense(new), model_args, model_kwargs)
+        _, state = inc.apply(
+            state, Change.dense(new, unconstrained=True), model_args, model_kwargs
+        )
         block_state = RandomWalkState(
             block_state.num_accepted + accept, block_state.num_steps + 1
         )
@@ -392,11 +400,21 @@ class GibbsFn(Block):
     def __init__(self, gibbs_fn):
         self.gibbs_fn = gibbs_fn
 
+    @staticmethod
+    def _constrained_shape(meta):
+        return (
+            meta.shape
+            if meta.transform is None
+            else tuple(meta.transform.forward_shape(meta.shape))
+        )
+
     def plan(self, inc):
         return [
             Change.dense(
                 {
-                    s: jnp.zeros(inc.sites[s].shape, inc.sites[s].dtype)
+                    s: jnp.zeros(
+                        self._constrained_shape(inc.sites[s]), inc.sites[s].dtype
+                    )
                     for s in self.sites
                 }
             )
@@ -407,10 +425,7 @@ class GibbsFn(Block):
         gibbs_sites = {s: constrained[s] for s in self.sites}
         others = {s: v for s, v in constrained.items() if s not in self.sites}
         new = self.gibbs_fn(rng_key, gibbs_sites, others)
-        values = {}
-        for s in self.sites:
-            t = inc.sites[s].transform
-            values[s] = new[s] if t is None else t.inv(new[s])
+        values = {s: new[s] for s in self.sites}
         _, state = inc.apply(state, Change.dense(values), model_args, model_kwargs)
         return state, block_state
 

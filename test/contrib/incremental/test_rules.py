@@ -21,25 +21,35 @@ def test_check_consistency_on_zoo(zoo_entry):
     check_consistency(inc, entry.args, entry.kwargs, num_changes=15, seed=2)
 
 
+@pytest.mark.parametrize("unconstrained", [False, True])
 @pytest.mark.parametrize(
     "model_name, site",
     [("gmm", "mu"), ("gmm", "w"), ("discrete", "p"), ("nested", "a")],
 )
-def test_dense_path_gradient_matches_log_density(model_name, site):
+def test_dense_path_gradient_matches_log_density(model_name, site, unconstrained):
     entry = ZOO[model_name]
     inc = IncrementalDensity(entry.model, entry.args, entry.kwargs)
     state = inc.init(model_args=entry.args, model_kwargs=entry.kwargs)
-    x0 = state.z[site]
+    t = inc.sites[site].transform
+    u0 = state.z[site]
+    u = u0 + 0.3
+    x0 = u0 if unconstrained or t is None else t(u0)
+    x = u if unconstrained or t is None else t(u)
 
-    def incremental(x):
+    def incremental(v):
         return inc.apply_delta(
-            state, Change.dense({site: x}), entry.args, entry.kwargs
+            state,
+            Change.dense({site: v}, unconstrained=unconstrained),
+            entry.args,
+            entry.kwargs,
         )[0]
 
-    def reference(x):
-        return inc.program.log_density(state.params, {**state.z, site: x}, entry.args, entry.kwargs)
+    def reference(v):
+        uv = v if unconstrained or t is None else t.inv(v)
+        return inc.program.log_density(
+            state.params, {**state.z, site: uv}, entry.args, entry.kwargs
+        )
 
-    x = x0 + 0.3
     # The reference subtracts two O(100) float32 totals and loses ~1e-3; the
     # incremental delta is formed from per-factor differences and is more accurate.
     assert_allclose(incremental(x), reference(x) - reference(x0), rtol=1e-4, atol=3e-3)

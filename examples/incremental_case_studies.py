@@ -226,14 +226,19 @@ def time_single_site_sweep(inc, state, site, plate, model_args, model_kwargs):
 
 def time_parameter_moves(inc, state, params, model_args, model_kwargs, num_moves=100):
     """Microseconds per dense change of all parameters (what a parameter kernel costs)."""
-    change = Change.dense({k: state.z[k] for k in params})
+    change = Change.dense({k: state.z[k] for k in params}, unconstrained=True)
     inc.plan(change)
     state = inc.resync(state, model_args, model_kwargs)
 
     def incremental_loop(state):
         def body(i, s):
             prop = {k: s.z[k] + 1e-3 for k in params}
-            return inc.apply(s, Change.dense(prop), model_args, model_kwargs)[1]
+            return inc.apply(
+                s,
+                Change.dense(prop, unconstrained=True),
+                model_args,
+                model_kwargs,
+            )[1]
 
         return lax.fori_loop(0, num_moves, body, state).total
 

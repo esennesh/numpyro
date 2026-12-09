@@ -28,6 +28,8 @@ from jax import lax
 import jax.numpy as jnp
 from jax.tree_util import register_pytree_node_class
 
+from numpyro.distributions.transforms import IndependentTransform
+
 
 class Same:
     """Marker for an unchanged value (singleton :data:`SAME`)."""
@@ -139,8 +141,10 @@ class Change:
     """
     A change to the latent values of a density program.
 
-    Build one with :meth:`dense` or :meth:`sliced` and combine with ``|``. Site names,
-    change kinds, plate names and slice lengths are static (pytree aux data); index
+    Build one with :meth:`dense` or :meth:`sliced` and combine with ``|``. Values are
+    given in each site's constrained/target space by default, or in unconstrained
+    Euclidean space with ``unconstrained=True``. Site names, change kinds, plate names,
+    slice lengths and ``unconstrained`` flags are static (pytree aux data); index
     arrays and new values are leaves, so a jitted function retraces only when the
     :attr:`signature` changes.
     """
@@ -150,24 +154,36 @@ class Change:
 
     # --- constructors
     @classmethod
-    def dense(cls, values=None, **kwargs):
-        """Replace whole site values: ``Change.dense({"mu": new_mu})``."""
+    def dense(cls, values=None, *, unconstrained=False, **kwargs):
+        """
+        Replace whole site values: ``Change.dense({"mu": new_mu})``.
+
+        :param dict values: site name -> new site value (in constrained/target space by
+            default, or in unconstrained Euclidean space when ``unconstrained=True``).
+        :param bool unconstrained: whether continuous site values are supplied in
+            unconstrained Euclidean space (default ``False``).
+        """
         values = {**(values or {}), **kwargs}
+        flag = bool(unconstrained)
         return cls(
             [
-                ("dense", (name,), (), (), (jnp.asarray(values[name]),))
+                ("dense", (name,), (), (), flag, (jnp.asarray(values[name]),))
                 for name in values
             ]
         )
 
     @classmethod
-    def sliced(cls, values, index):
+    def sliced(cls, values, index, *, unconstrained=False):
         """
         Replace the sub-block of one or more sites addressed by ``index``.
 
-        :param dict values: site name -> new sub-block, laid out like the site's value
-            with each indexed axis replaced by the number of indices.
+        :param dict values: site name -> new sub-block (in constrained/target space by
+            default, or in unconstrained Euclidean space when ``unconstrained=True``),
+            laid out like the site's value with each indexed axis replaced by the
+            number of indices.
         :param dict index: plate name (or integer axis) -> index array (scalar or 1-D).
+        :param bool unconstrained: whether continuous site values are supplied in
+            unconstrained Euclidean space (default ``False``).
         """
         plates = tuple(index.keys())
         idxs = tuple(jnp.atleast_1d(jnp.asarray(index[p])) for p in plates)
@@ -177,7 +193,7 @@ class Change:
         names = tuple(values.keys())
         vals = tuple(jnp.asarray(values[n]) for n in names)
         ks = tuple(int(i.shape[0]) for i in idxs)
-        return cls([("sliced", names, plates, ks, idxs + vals)])
+        return cls([("sliced", names, plates, ks, bool(unconstrained), idxs + vals)])
 
     def __or__(self, other):
         return Change(self.entries + other.entries)
@@ -188,17 +204,17 @@ class Change:
 
     # --- pytree
     def tree_flatten(self):
-        leaves = [leaf for e in self.entries for leaf in e[4]]
-        aux = tuple((e[0], e[1], e[2], e[3]) for e in self.entries)
+        leaves = [leaf for e in self.entries for leaf in e[5]]
+        aux = tuple((e[0], e[1], e[2], e[3], e[4]) for e in self.entries)
         return leaves, aux
 
     @classmethod
     def tree_unflatten(cls, aux, leaves):
         leaves = list(leaves)
         entries = []
-        for kind, names, plates, ks in aux:
+        for kind, names, plates, ks, unconstrained in aux:
             n = len(names) + len(plates)
-            entries.append((kind, names, plates, ks, tuple(leaves[:n])))
+            entries.append((kind, names, plates, ks, unconstrained, tuple(leaves[:n])))
             leaves = leaves[n:]
         return cls(entries)
 
@@ -208,28 +224,67 @@ class Change:
 
     def __repr__(self):
         parts = []
-        for kind, names, plates, ks, _ in self.entries:
+        for kind, names, plates, ks, unconstrained, _ in self.entries:
+            suffix = ", unconstrained=True" if unconstrained else ""
             if kind == "dense":
-                parts.append(f"dense({names[0]})")
+                parts.append(f"dense({names[0]}{suffix})")
             else:
                 idx = ", ".join(f"{p}[{k}]" for p, k in zip(plates, ks))
-                parts.append(f"sliced({', '.join(names)}; {idx})")
+                parts.append(f"sliced({', '.join(names)}; {idx}{suffix})")
         return "Change(" + "; ".join(parts) + ")"
+
+
+def _coupled_event_dim(transform):
+    while isinstance(transform, IndependentTransform):
+        transform = transform.base_transform
+    return transform.codomain.event_dim
+
+
+def _slice_transform(transform, full_shape, axes, idxs):
+    """Slice any batch-shaped array parameters of ``transform`` along ``(axes, idxs)``."""
+    full_ndim = len(full_shape)
+
+    def slice_leaf(leaf):
+        arr = jnp.asarray(leaf)
+        offset = full_ndim - arr.ndim
+        if offset < 0:
+            return leaf
+        l_axes, l_idxs = [], []
+        for a, idx in zip(axes, idxs):
+            la = a - offset
+            if la >= 0 and arr.shape[la] != 1:
+                l_axes.append(la)
+                l_idxs.append(idx)
+        return gather_rect(arr, tuple(l_axes), tuple(l_idxs)) if l_axes else leaf
+
+    return jax.tree.map(slice_leaf, transform)
 
 
 def input_deltas(change, program):
     """Map ``change`` onto the program's site inputs; returns ``{site: Δ}``."""
     out = {}
-    for g, (kind, names, plates, ks, leaves) in enumerate(change.entries):
+    for g, (kind, names, plates, ks, unconstrained, leaves) in enumerate(
+        change.entries
+    ):
         if kind == "dense":
             (name,) = names
             (value,) = leaves
             meta = program.sites[name]
-            if tuple(value.shape) != tuple(meta.shape):
+            t = meta.transform
+            constrained = not unconstrained and t is not None
+            expected = (
+                tuple(t.forward_shape(meta.shape)) if constrained else tuple(meta.shape)
+            )
+            if tuple(value.shape) != expected:
+                space = "Constrained" if constrained else "Unconstrained"
+                if meta.is_discrete:
+                    space = "Dense"
                 raise ValueError(
-                    f"Dense change for '{name}' has shape {value.shape}, expected "
-                    f"{meta.shape}."
+                    f"{space} dense change for '{name}' has shape {value.shape}, "
+                    f"expected {expected}."
                 )
+            if constrained:
+                value = t.inv(value)
             out[name] = Dense(value)
             continue
         idxs = leaves[: len(plates)]
@@ -238,10 +293,15 @@ def input_deltas(change, program):
         for name, value in zip(names, values):
             meta = program.sites[name]
             plate_axes = dict(meta.plates)
+            t = meta.transform
+            constrained = not unconstrained and t is not None
+            full_shape = (
+                tuple(t.forward_shape(meta.shape)) if constrained else tuple(meta.shape)
+            )
             axes = []
             for p in plates:
                 if isinstance(p, int):
-                    axes.append(p % len(meta.shape))
+                    axes.append(p % len(full_shape))
                 elif p in plate_axes:
                     axes.append(plate_axes[p])
                 else:
@@ -249,12 +309,25 @@ def input_deltas(change, program):
                         f"Site '{name}' is not inside plate '{p}' "
                         f"(its plates are {[q for q, _ in meta.plates]})."
                     )
-            expected = sliced_shape(meta.shape, axes, ks)
+            expected = sliced_shape(full_shape, axes, ks)
             if tuple(value.shape) != expected:
+                space = "Constrained" if constrained else "Unconstrained"
+                if meta.is_discrete:
+                    space = "Sliced"
                 raise ValueError(
-                    f"Sliced change for '{name}' has shape {value.shape}, expected "
-                    f"{expected}."
+                    f"{space} sliced change for '{name}' has shape {value.shape}, "
+                    f"expected {expected}."
                 )
+            if constrained:
+                coupled_ndim = _coupled_event_dim(t)
+                if coupled_ndim and any(
+                    a >= len(full_shape) - coupled_ndim for a in axes
+                ):
+                    raise ValueError(
+                        f"Cannot slice coupled event dimension of constrained site "
+                        f"'{name}'; pass unconstrained=True or update the whole event."
+                    )
+                value = _slice_transform(t, full_shape, axes, idxs).inv(value)
             out[name] = Sliced(tuple(axes), tuple(idxs), value, token)
     return out
 

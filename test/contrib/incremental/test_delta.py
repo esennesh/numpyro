@@ -85,3 +85,22 @@ def test_change_retraces_only_per_signature():
 def test_change_validation():
     with pytest.raises(ValueError, match="1-D integer"):
         Change.sliced({"z": jnp.array([1])}, {"data": jnp.array(0.5)})
+
+
+def test_change_unconstrained_flag_and_signature():
+    c_con = Change.dense(w=jnp.array([0.2, 0.3, 0.5]))
+    c_unc = Change.dense(w=jnp.zeros(2), unconstrained=True)
+    assert c_con.signature != c_unc.signature
+    assert "unconstrained=True" not in repr(c_con)
+    assert "dense(w, unconstrained=True)" in repr(c_unc)
+
+    s_con = Change.sliced({"s": jnp.array([1.5])}, {"data": 0})
+    s_unc = Change.sliced({"s": jnp.array([0.4])}, {"data": 0}, unconstrained=True)
+    assert s_con.signature != s_unc.signature
+    assert "sliced(s; data[1], unconstrained=True)" in repr(s_unc)
+
+    combined = c_con | s_unc
+    leaves, treedef = jax.tree.flatten(combined)
+    back = jax.tree.unflatten(treedef, leaves)
+    assert back.signature == combined.signature
+    assert [e[4] for e in back.entries] == [False, True]

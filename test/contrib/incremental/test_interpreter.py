@@ -19,35 +19,10 @@ TOL = dict(rtol=1e-4, atol=1e-4)
 
 def _random_changes(inc, rng, n):
     """A sequence of random single-element sliced and dense changes."""
-    changes = []
-    sites = list(inc.sites)
-    for _ in range(n):
-        name = sites[rng.randint(len(sites))]
-        meta = inc.sites[name]
-        k = meta.support_size or 5
-
-        def draw(shape, discrete=meta.is_discrete, k=k):
-            if discrete:
-                return np.asarray(rng.randint(k, size=shape), dtype=np.int32)
-            return np.asarray(rng.standard_normal(shape), dtype=np.float32)
-
-        if meta.plates and rng.rand() < 0.7:
-            # slice along a random non-empty subset of plates
-            plates = [p for p, _ in meta.plates if rng.rand() < 0.7] or [
-                meta.plates[0][0]
-            ]
-            axes = dict(meta.plates)
-            index = {}
-            shape = list(meta.shape)
-            for p in plates:
-                size = meta.shape[axes[p]]
-                kk = rng.randint(1, min(size, 3) + 1)
-                index[p] = rng.choice(size, size=kk, replace=False).astype(np.int32)
-                shape[axes[p]] = kk
-            changes.append(Change.sliced({name: draw(tuple(shape))}, index))
-        else:
-            changes.append(Change.dense({name: draw(meta.shape)}))
-    return changes
+    return [
+        incremental_module.random_change(inc, rng, unconstrained=bool(rng.rand() < 0.5))
+        for _ in range(n)
+    ]
 
 
 def _check_state(inc, state, entry):
@@ -136,15 +111,17 @@ def test_expected_tags(model_name, site):
     entry = ZOO[model_name]
     inc = IncrementalDensity(entry.model, entry.args, entry.kwargs)
     meta = inc.sites[site]
+    t = meta.transform
+    full_shape = tuple(t.forward_shape(meta.shape)) if t is not None else meta.shape
     if meta.plates:
         index = {p: 0 for p, _ in meta.plates}
-        shape = list(meta.shape)
+        shape = list(full_shape)
         for _, a in meta.plates:
             shape[a] = 1
-        value = jnp.zeros(shape, dtype=meta.dtype)
+        value = jnp.ones(shape, dtype=meta.dtype)
         change = Change.sliced({site: value}, index)
     else:
-        change = Change.dense({site: jnp.zeros(meta.shape, dtype=meta.dtype)})
+        change = Change.dense({site: jnp.ones(full_shape, dtype=meta.dtype)})
     tags = inc.tags(change)
     for factor, kind in EXPECTED_TAGS[(model_name, site)].items():
         assert tags[factor] == kind, (factor, tags)
@@ -231,3 +208,91 @@ def test_parameter_refresh(cache, monkeypatch):
         state = updated
     assert len(traces) == initial_traces
     assert len(cache_traces) == 1
+
+
+@pytest.mark.parametrize("cache", ["all", "plan"])
+def test_constrained_and_unconstrained_changes(cache):
+    # 1. GMM: Dirichlet simplex ``w`` ((3,) constrained vs (2,) unconstrained)
+    # and LogNormal ``s`` (positive vs real).
+    gmm_entry = ZOO["gmm"]
+    inc = IncrementalDensity(gmm_entry.model, gmm_entry.args, cache=cache)
+    inc.plan_site_changes()
+    state = inc.init(model_args=gmm_entry.args)
+
+    w_new_u = jnp.array([-0.5, 0.7], dtype=jnp.float32)
+    w_new_c = inc.sites["w"].transform(w_new_u)
+    s_new_u = jnp.array(0.4, dtype=jnp.float32)
+    s_new_c = inc.sites["s"].transform(s_new_u)
+    dc, next_c = inc.apply(
+        state, Change.dense({"w": w_new_c, "s": s_new_c}), gmm_entry.args
+    )
+    du, next_u = inc.apply(
+        state,
+        Change.dense({"w": w_new_u, "s": s_new_u}, unconstrained=True),
+        gmm_entry.args,
+    )
+    assert_allclose(dc, du, **TOL)
+    assert_allclose(next_c.total, next_u.total, **TOL)
+    assert_allclose(next_c.z["w"], next_u.z["w"], **TOL)
+    assert_allclose(next_c.z["s"], next_u.z["s"], **TOL)
+    _check_state(inc, next_c, gmm_entry)
+
+    # Slicing a coupled event axis of a constrained site is rejected, while
+    # unconstrained slicing along that axis is allowed.
+    with pytest.raises(ValueError, match="coupled event dimension"):
+        inc.apply_delta(
+            state, Change.sliced({"w": jnp.array([0.5])}, {0: 0}), gmm_entry.args
+        )
+    if cache == "all":
+        d_elem, _ = inc.apply_delta(
+            state,
+            Change.sliced({"w": jnp.array([0.1])}, {0: 0}, unconstrained=True),
+            gmm_entry.args,
+        )
+        assert jnp.isfinite(d_elem)
+
+    # 2. Plated InverseWishart ``cov`` ((2, 2, 2) constrained vs (2, 3) unconstrained):
+    # sliced change along the component plate.
+    mvn_entry = ZOO["mvn_mixture"]
+    inc_mvn = IncrementalDensity(mvn_entry.model, mvn_entry.args, cache=cache)
+    inc_mvn.plan_site_changes()
+    s_mvn = inc_mvn.init(model_args=mvn_entry.args)
+    cov_u_slice = jnp.array([[0.1, -0.2, 0.3]], dtype=jnp.float32)  # (1, 3)
+    cov_c_slice = inc_mvn.sites["cov"].transform(cov_u_slice)  # (1, 2, 2)
+    assert cov_c_slice.shape == (1, 2, 2)
+    dc_mvn, s_mvn_c = inc_mvn.apply(
+        s_mvn, Change.sliced({"cov": cov_c_slice}, {"component": 1}), mvn_entry.args
+    )
+    du_mvn, s_mvn_u = inc_mvn.apply(
+        s_mvn,
+        Change.sliced({"cov": cov_u_slice}, {"component": 1}, unconstrained=True),
+        mvn_entry.args,
+    )
+    assert_allclose(dc_mvn, du_mvn, **TOL)
+    assert_allclose(s_mvn_c.z["cov"], s_mvn_u.z["cov"], **TOL)
+    _check_state(inc_mvn, s_mvn_c, mvn_entry)
+
+    # 3. Plated Uniform with per-element vector bounds: constrained sliced change must
+    # slice the transform's bounds at the target plate index.
+    def bounded_model(low, high, y):
+        with numpyro.plate("N", y.shape[0]):
+            x = numpyro.sample("x", dist.Uniform(low, high))
+            numpyro.sample("obs", dist.Normal(x, 1.0), obs=y)
+
+    low = jnp.array([0.0, 10.0, 20.0, 30.0])
+    high = jnp.array([2.0, 14.0, 26.0, 38.0])
+    y = jnp.array([1.0, 12.0, 23.0, 34.0])
+    inc_b = IncrementalDensity(bounded_model, (low, high, y), cache=cache)
+    inc_b.plan_site_changes()
+    sb = inc_b.init(model_args=(low, high, y))
+    x2_c = jnp.array([24.5])
+    x2_u = jax.scipy.special.logit((x2_c - low[2:3]) / (high[2:3] - low[2:3]))
+    db_c, sb_c = inc_b.apply(sb, Change.sliced({"x": x2_c}, {"N": 2}), (low, high, y))
+    db_u, sb_u = inc_b.apply(
+        sb,
+        Change.sliced({"x": x2_u}, {"N": 2}, unconstrained=True),
+        (low, high, y),
+    )
+    assert_allclose(db_c, db_u, **TOL)
+    assert_allclose(sb_c.z["x"], sb_u.z["x"], **TOL)
+

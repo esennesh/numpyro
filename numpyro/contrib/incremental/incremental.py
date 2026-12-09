@@ -13,6 +13,7 @@ import jax.numpy as jnp
 
 from numpyro.contrib.incremental.delta import (
     Change,
+    _slice_transform,
     apply_change_to_values,
     input_deltas,
 )
@@ -174,7 +175,12 @@ class IncrementalDensity:
         for name in sites or self.program.site_names:
             meta = self.sites[name]
             if dense:
-                changes.append(Change.dense({name: jnp.zeros(meta.shape, meta.dtype)}))
+                changes.append(
+                    Change.dense(
+                        {name: jnp.zeros(meta.shape, meta.dtype)},
+                        unconstrained=True,
+                    )
+                )
             axes = dict(meta.plates)
             names = [p for p, _ in meta.plates]
             for r in range(1, len(names) + 1):
@@ -186,7 +192,11 @@ class IncrementalDensity:
                             shape[axes[p]] = k
                             index[p] = jnp.arange(k)
                         changes.append(
-                            Change.sliced({name: jnp.zeros(shape, meta.dtype)}, index)
+                            Change.sliced(
+                                {name: jnp.zeros(shape, meta.dtype)},
+                                index,
+                                unconstrained=True,
+                            )
                         )
         return self.plan(*changes)
 
@@ -305,7 +315,7 @@ class IncrementalDensity:
 # ----------------------------------------------------------------- consistency
 
 
-def random_change(inc, rng, max_block=3, p_sliced=0.7):
+def random_change(inc, rng, max_block=3, p_sliced=0.7, *, unconstrained=False):
     """
     A random single-site change for testing: a sliced change along a random non-empty
     subset of the site's plates (block of at most ``max_block`` indices per axis) with
@@ -319,19 +329,35 @@ def random_change(inc, rng, max_block=3, p_sliced=0.7):
     def draw(shape):
         if meta.is_discrete:
             return np.asarray(rng.randint(k, size=shape), dtype=np.int32)
-        return np.asarray(rng.standard_normal(shape), dtype=np.float32)
+        scale = 1.0 if unconstrained else 0.5
+        return np.asarray(scale * rng.standard_normal(shape), dtype=np.float32)
 
+    t = meta.transform
     if meta.plates and rng.rand() < p_sliced:
         plates = [p for p, _ in meta.plates if rng.rand() < 0.7] or [meta.plates[0][0]]
         axes = dict(meta.plates)
         index, shape = {}, list(meta.shape)
+        slice_axes, slice_idxs = [], []
         for p in plates:
-            size = meta.shape[axes[p]]
+            a = axes[p]
+            size = meta.shape[a]
             kk = rng.randint(1, min(size, max_block) + 1)
-            index[p] = rng.choice(size, size=kk, replace=False).astype(np.int32)
-            shape[axes[p]] = kk
-        return Change.sliced({name: draw(tuple(shape))}, index)
-    return Change.dense({name: draw(meta.shape)})
+            idx = rng.choice(size, size=kk, replace=False).astype(np.int32)
+            index[p] = idx
+            shape[a] = kk
+            slice_axes.append(a)
+            slice_idxs.append(jnp.asarray(idx))
+        val = draw(tuple(shape))
+        if not unconstrained and t is not None:
+            full_shape = tuple(t.forward_shape(meta.shape))
+            val = _slice_transform(t, full_shape, tuple(slice_axes), tuple(slice_idxs))(
+                val
+            )
+        return Change.sliced({name: val}, index, unconstrained=unconstrained)
+    val = draw(meta.shape)
+    if not unconstrained and t is not None:
+        val = t(val)
+    return Change.dense({name: val}, unconstrained=unconstrained)
 
 
 def check_consistency(
@@ -357,7 +383,9 @@ def check_consistency(
     for step in range(num_changes):
         change = random_change(inc, rng)
         delta, new_state = inc.apply(state, change, model_args, model_kwargs)
-        fresh = inc.program.eval(new_state.params, new_state.z, model_args, model_kwargs)
+        fresh = inc.program.eval(
+            new_state.params, new_state.z, model_args, model_kwargs
+        )
         cached = inc.factor_values(new_state)
         for name in inc.program.factor_names:
             err = np.max(np.abs(np.asarray(cached[name]) - np.asarray(fresh[name])))
