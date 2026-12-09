@@ -363,9 +363,11 @@ Parameter updates and compilation reuse
 
 Parameter and mutable sites are runtime inputs, stored in
 :class:`~numpyro.contrib.incremental.IncrementalState` separately from latent values
-and cached intermediates. Continuous latent values are unconstrained; parameter
-values are supplied as model-site values. Parameters remain fixed during incremental
-latent updates and cannot be targeted by ``Change``.
+and cached intermediates. Continuous latent values are stored unconstrained in
+``state.z``, while ``init``, ``Change.dense`` and ``Change.sliced`` accept constrained
+target-space values by default (or unconstrained Euclidean values with
+``unconstrained=True``); parameter values are supplied as model-site values. Parameters
+remain fixed during incremental latent updates and cannot be targeted by ``Change``.
 
 ``init(..., param_map=None)`` uses the prototype parameters captured when the density
 was constructed. ``resync(state, param_map=None)`` instead preserves ``state.params``.
